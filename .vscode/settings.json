@@ -1,0 +1,3 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/../Christmas-Tree-venv/Scripts/python.exe"
+}

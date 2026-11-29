@@ -1,10 +1,16 @@
 import math
+import os
 import random
+from pathlib import Path
+
+import numpy as np
 import pygame
+import pygame.freetype
 
 # ================== 全局参数 ==================
 WIDTH, HEIGHT = 1600, 900
-BLACK = (0, 0, 0)
+ROTATION_SPEED = 0.27      # 弧度/秒
+DISPLAY_NAME = "圣诞快乐宝宝"   # 修改这里的名字或祝福语
 
 # 粒子数量
 TREE_POINTS   = 50000      # 树更“毛茸茸”
@@ -237,45 +243,118 @@ def draw_snow2d(surface, flakes):
         pygame.draw.circle(surface, (255, 255, 255, a5), (cx, cy), r5)
 
 
-# ================== 3D -> 2D 投影（俯视） ==================
-def project_point(x, y, z, angle):
-    cos_a = math.cos(angle)
-    sin_a = math.sin(angle)
-    xz = x * cos_a - z * sin_a
-    zz = x * sin_a + z * cos_a
+# ================== 粒子渲染 ==================
+class ParticleRenderer:
+    def __init__(self, screen, points, text):
+        self.screen = screen
+        self.text = text
+        self.x, y, self.z = np.array([point[:3] for point in points]).T.copy()
+        self.cos_pitch = math.cos(PITCH)
+        self.sin_pitch = math.sin(PITCH)
+        self.pitch_y = y * self.cos_pitch
+        self.pitch_depth = y * self.sin_pitch
+        self.colors = np.array([screen.map_rgb(point[3]) for point in points], dtype=np.uint32)
+        self.pixel_ranks = np.zeros(WIDTH * HEIGHT, dtype=np.int32)
+        self.circle_offsets = {}
+        for radius in range(1, 4):
+            stamp = pygame.Surface((2 * radius, 2 * radius), pygame.SRCALPHA)
+            pygame.draw.circle(stamp, (255, 255, 255), (radius, radius), radius)
+            x, y = np.nonzero(pygame.surfarray.array_alpha(stamp))
+            self.circle_offsets[radius] = (x - radius, y - radius)
 
-    cos_p = math.cos(PITCH)
-    sin_p = math.sin(PITCH)
-    yp = y * cos_p - zz * sin_p
-    zp = y * sin_p + zz * cos_p
+    def draw(self, angle, snow_surface):
+        cos_angle, sin_angle = math.cos(angle), math.sin(angle)
+        rotated_x = self.x * cos_angle - self.z * sin_angle
+        rotated_z = self.x * sin_angle + self.z * cos_angle
+        depth = self.pitch_depth + rotated_z * self.cos_pitch + CAM_DIST
+        in_front = depth > 0.1
+        depth = depth[in_front]
+        projected_y = self.pitch_y[in_front] - rotated_z[in_front] * self.sin_pitch - CAM_HEIGHT
+        scale = (HEIGHT * 0.63) / depth
+        x = (WIDTH / 2 + rotated_x[in_front] * scale).astype(np.int32)
+        y = (HEIGHT / 2 - projected_y * scale).astype(np.int32)
 
-    zp = zp + CAM_DIST
-    yp = yp - CAM_HEIGHT
+        on_screen = (0 <= x) & (x < WIDTH) & (0 <= y) & (y < HEIGHT)
+        x, y, depth = x[on_screen], y[on_screen], depth[on_screen]
+        radii = np.maximum(1, (3.6 - depth * 0.13).astype(np.int32))
 
-    if zp <= 0.1:
-        return None
+        # Rank visible particles back to front. Each pixel keeps its nearest particle.
+        far_to_near = np.argsort(-depth, kind="stable")
+        ranks = np.empty(len(depth), dtype=np.int32)
+        ranks[far_to_near] = np.arange(1, len(depth) + 1, dtype=np.int32)
+        palette = np.empty(len(depth) + 1, dtype=np.uint32)
+        palette[0] = self.screen.map_rgb((0, 0, 0))
+        palette[1:] = self.colors[in_front][on_screen][far_to_near]
 
-    f = (HEIGHT * 0.63) / zp
-    sx = int(WIDTH / 2 + xz * f)
-    sy = int(HEIGHT / 2 - yp * f)
-    depth = zp
-    return sx, sy, depth
+        self.pixel_ranks.fill(0)
+        for radius, (dx, dy) in self.circle_offsets.items():
+            selected = radii == radius
+            px = x[selected, None] + dx
+            py = y[selected, None] + dy
+            inside = (0 <= px) & (px < WIDTH) & (0 <= py) & (py < HEIGHT)
+            offsets = py[inside] * WIDTH + px[inside]
+            stamps = np.broadcast_to(ranks[selected, None], px.shape)
+            np.maximum.at(self.pixel_ranks, offsets, stamps[inside])
+
+        pixels = palette[self.pixel_ranks].reshape(HEIGHT, WIDTH).T
+        pygame.surfarray.blit_array(self.screen, pixels)
+        self.screen.blits(self.text, doreturn=False)
+        self.screen.blit(snow_surface, (0, 0))
+
+
+def render_display_name(default_font):
+    if not DISPLAY_NAME.isascii():
+        windows_dir = os.environ.get("WINDIR")
+        if windows_dir:
+            # 直接读取字体文件，绕开 Windows 字体注册表扫描。
+            font_dir = Path(windows_dir) / "Fonts"
+            paths = [font_dir / filename for filename in ("msyh.ttc", "simsun.ttc", "simsunb.ttf", "simhei.ttf")]
+        else:
+            font_path = pygame.font.match_font(("Noto Sans CJK SC", "PingFang SC", "WenQuanYi Micro Hei"))
+            paths = [Path(font_path)] if font_path else []
+
+        for path in paths:
+            if not path.is_file():
+                continue
+            try:
+                font = pygame.freetype.Font(str(path), default_font.get_height())
+                if all(glyph is not None for glyph in font.get_metrics(DISPLAY_NAME)):
+                    surface, _ = font.render(DISPLAY_NAME, fgcolor="white")
+                    return surface
+            except (OSError, pygame.error):
+                continue
+
+    return default_font.render(DISPLAY_NAME, True, (255, 255, 255))
 
 
 # ================== 主循环 ==================
 def main():
     pygame.init()
-    screen = pygame.display.set_mode((WIDTH, HEIGHT))
-    pygame.display.set_caption("Merry Christmas")
     clock = pygame.time.Clock()
-    font = pygame.font.SysFont("Monotype Corsiva", 45, bold=False)
+    try:
+        font = pygame.font.SysFont("Monotype Corsiva", 45)
+    except (TypeError, OSError):
+        # Invalid system font entries can prevent Pygame from loading any font.
+        font = pygame.font.Font(None, 45)
 
-    tree = gen_tree_points()
-    ground = gen_ground_points()
-    stars = gen_star_points()
-    heart = gen_heart_points()
+    points = gen_tree_points() + gen_ground_points() + gen_star_points() + gen_heart_points()
     snow2d = init_snow2d()
-    snow_surface = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    size = (WIDTH, HEIGHT)
+    # RGBA byte order for direct upload to the GPU snow texture.
+    snow_surface = pygame.image.frombuffer(bytearray(WIDTH * HEIGHT * 4), size, "RGBA")
+    text1 = font.render("Merry Christmas", True, (255, 255, 255))
+    text2 = render_display_name(font)
+    text = [(text1, (40, HEIGHT // 3)), (text2, (40, HEIGHT // 3 + text1.get_height() + 10))]
+
+    try:
+        from gl_particles import open_renderer
+    except ImportError:
+        particles = None
+    else:
+        particles = open_renderer(size, points, text, PITCH, (CAM_DIST, CAM_HEIGHT))
+    if particles is None:
+        particles = ParticleRenderer(pygame.display.set_mode(size), points, text)
+    pygame.display.set_caption("Merry Christmas")
 
     angle = 0.0
     running = True
@@ -288,34 +367,11 @@ def main():
             if event.type == pygame.QUIT:
                 running = False
 
-        screen.fill(BLACK)
-
         update_snow2d(snow2d, dt)
-
-        draw_list = []
-        for x, y, z, color in tree + ground + stars + heart:
-            proj = project_point(x, y, z, angle)
-            if proj:
-                sx, sy, depth = proj
-                size = max(1, int(3.6 - depth * 0.13))
-                draw_list.append((depth, sx, sy, size, color))
-
-        draw_list.sort(key=lambda v: v[0], reverse=True)
-        for _, sx, sy, size, color in draw_list:
-            if 0 <= sx < WIDTH and 0 <= sy < HEIGHT:
-                pygame.draw.circle(screen, color, (sx, sy), size)
-
-        text1 = font.render("Merry Christmas", True, (255, 255, 255))
-        screen.blit(text1, (40, HEIGHT // 3))
-
-        text2 = font.render("647", True, (255, 255, 255))
-        screen.blit(text2, (40, HEIGHT // 3 + text1.get_height() + 10))
-
         draw_snow2d(snow_surface, snow2d)
-        screen.blit(snow_surface, (0, 0))
-
+        particles.draw(angle, snow_surface)
         pygame.display.flip()
-        angle += 0.0045
+        angle = (angle + ROTATION_SPEED * dt) % math.tau
 
     pygame.quit()
 

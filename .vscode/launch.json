@@ -1,0 +1,14 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run Christmas Tree",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/../Christmas-Tree-venv/Scripts/python.exe",
+      "program": "${workspaceFolder}/tree.py",
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole"
+    }
+  ]
+}
